@@ -993,10 +993,17 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     # the *original* snapshot; this is intentional and safe as long as
     # no step depends on a column added by a previous step in the same call.
     if "consecutive_failures" not in cols:
-        conn.execute(
-            "ALTER TABLE tasks ADD COLUMN consecutive_failures "
-            "INTEGER NOT NULL DEFAULT 0"
-        )
+        try:
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN consecutive_failures "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+        except sqlite3.OperationalError as exc:
+            # Gateway startup can race with another kanban initializer against
+            # the same SQLite DB. If another connection added the column after
+            # our PRAGMA snapshot, treat the duplicate-column error as success.
+            if "duplicate column name" not in str(exc).lower():
+                raise
         if "spawn_failures" in cols:
             conn.execute(
                 "UPDATE tasks SET consecutive_failures = COALESCE(spawn_failures, 0)"

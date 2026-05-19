@@ -3654,3 +3654,41 @@ class TestRegisterMcpServers:
                 )
 
         _servers.pop("srv", None)
+
+
+class TestMCPRuntimeContract:
+    def test_runtime_contract_detects_private_localhost_and_scope(self):
+        from tools.mcp_tool import _mcp_runtime_contract
+
+        contract = _mcp_runtime_contract(
+            "local",
+            {
+                "url": "http://127.0.0.1:8000/mcp",
+                "tools": {"include": ["search"]},
+                "egress_owner": "devbox",
+            },
+            connected=True,
+        )
+
+        assert contract["private_network"] is True
+        assert contract["tunnel"] is False
+        assert contract["egress_owner"] == "devbox"
+        assert contract["permission_scope"] == "tools.include"
+        assert contract["liveness_check"]["connected"] is True
+        assert contract["liveness_check"]["check"] == "list_tools"
+
+    def test_runtime_contract_detects_tunnel_and_stdio_defaults(self):
+        from tools.mcp_tool import _mcp_runtime_contract
+
+        tunneled = _mcp_runtime_contract(
+            "remote",
+            {"url": "https://abc.trycloudflare.com/mcp"},
+            connected=False,
+        )
+        stdio = _mcp_runtime_contract("fs", {"command": "npx"}, connected=True)
+
+        assert tunneled["tunnel"] is True
+        assert tunneled["egress_owner"] == "tunnel_endpoint"
+        assert stdio["private_network"] is True
+        assert stdio["egress_owner"] == "local_process"
+        assert stdio["permission_scope"] == "all_server_tools"

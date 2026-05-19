@@ -77,6 +77,7 @@ Thread safety:
 import asyncio
 import concurrent.futures
 import inspect
+import ipaddress
 import json
 import logging
 import math
@@ -88,8 +89,93 @@ import threading
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+
+def _is_private_mcp_host(hostname: str | None) -> bool:
+    """Best-effort classification for MCP runtime contract diagnostics."""
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    if host in {"localhost"} or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host.endswith(".local") or host.endswith(".internal") or host.endswith(".lan")
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+
+
+def _is_tunnel_mcp_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    tunnel_suffixes = (
+        ".trycloudflare.com",
+        ".ngrok-free.app",
+        ".ngrok.app",
+        ".ngrok.io",
+        ".loca.lt",
+        ".localtunnel.me",
+        ".serveo.net",
+        ".tunnelmole.net",
+    )
+    return any(host.endswith(suffix) for suffix in tunnel_suffixes)
+
+
+def _mcp_permission_scope(cfg: dict) -> str:
+    explicit = cfg.get("permission_scope") or cfg.get("scope") or cfg.get("permissions")
+    if explicit:
+        return str(explicit)
+    tools_cfg = cfg.get("tools") or {}
+    include = tools_cfg.get("include") if isinstance(tools_cfg, dict) else None
+    exclude = tools_cfg.get("exclude") if isinstance(tools_cfg, dict) else None
+    if include:
+        return "tools.include"
+    if exclude:
+        return "all_except_tools.exclude"
+    return "all_server_tools"
+
+
+def _mcp_runtime_contract(name: str, cfg: dict, *, connected: bool, server=None) -> dict:
+    """Return MCP runtime contract metadata without exposing secrets."""
+    url = cfg.get("url") or ""
+    parsed = urlparse(url) if url else None
+    hostname = parsed.hostname if parsed else None
+    transport = cfg.get("transport", "http") if "url" in cfg else "stdio"
+    tunnel = bool(cfg.get("tunnel") or cfg.get("tunnel_enabled") or _is_tunnel_mcp_host(hostname))
+    private_network = bool(
+        cfg.get("private_network")
+        or cfg.get("private_network_required")
+        or (transport == "stdio")
+        or _is_private_mcp_host(hostname)
+    )
+    egress_owner = cfg.get("egress_owner") or cfg.get("network_owner")
+    if not egress_owner:
+        if transport == "stdio":
+            egress_owner = "local_process"
+        elif tunnel:
+            egress_owner = "tunnel_endpoint"
+        elif hostname:
+            egress_owner = hostname
+        else:
+            egress_owner = "unknown"
+    liveness = {
+        "connected": bool(connected),
+        "check": cfg.get("liveness_check") or "list_tools",
+        "keepalive_interval_sec": 180,
+    }
+    if server is not None and getattr(server, "_error", None):
+        liveness["last_error"] = _exc_str(getattr(server, "_error"))
+    return {
+        "tunnel": tunnel,
+        "private_network": private_network,
+        "egress_owner": str(egress_owner),
+        "permission_scope": _mcp_permission_scope(cfg),
+        "liveness_check": liveness,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3201,6 +3287,7 @@ def get_mcp_status() -> List[dict]:
                 "transport": transport,
                 "tools": len(server._registered_tool_names) if hasattr(server, "_registered_tool_names") else len(server._tools),
                 "connected": True,
+                **_mcp_runtime_contract(name, cfg, connected=True, server=server),
             }
             if server._sampling:
                 entry["sampling"] = dict(server._sampling.metrics)
@@ -3211,6 +3298,7 @@ def get_mcp_status() -> List[dict]:
                 "transport": transport,
                 "tools": 0,
                 "connected": False,
+                **_mcp_runtime_contract(name, cfg, connected=False),
             })
 
     return result

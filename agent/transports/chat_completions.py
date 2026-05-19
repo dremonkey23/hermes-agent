@@ -576,19 +576,78 @@ class ChatCompletionsTransport(ProviderTransport):
             return False
         return True
 
-    def extract_cache_stats(self, response: Any) -> dict[str, int] | None:
-        """Extract OpenRouter/OpenAI cache stats from prompt_tokens_details."""
+    def extract_cache_stats(self, response: Any) -> dict[str, Any] | None:
         usage = getattr(response, "usage", None)
-        if usage is None:
-            return None
-        details = getattr(usage, "prompt_tokens_details", None)
-        if details is None:
-            return None
-        cached = getattr(details, "cached_tokens", 0) or 0
-        written = getattr(details, "cache_write_tokens", 0) or 0
+        details = getattr(usage, "prompt_tokens_details", None) if usage is not None else None
+
+        cached = (getattr(details, "cached_tokens", 0) or 0) if details is not None else 0
+        written = (getattr(details, "cache_write_tokens", 0) or 0) if details is not None else 0
+        stats: dict[str, Any] = {}
         if cached or written:
-            return {"cached_tokens": cached, "creation_tokens": written}
-        return None
+            stats.update({"cached_tokens": cached, "creation_tokens": written})
+
+        diagnostics = self._extract_cache_diagnostics(response, details)
+        if diagnostics:
+            stats["diagnostics"] = diagnostics
+
+        return stats or None
+
+    def _extract_cache_diagnostics(self, response: Any, details: Any = None) -> dict[str, Any] | None:
+        """Extract provider cache diagnostics without coupling callers to SDK shapes.
+
+        Providers expose this data inconsistently: OpenRouter may place response
+        cache status in HTTP headers, while OpenAI-compatible SDKs may surface
+        prompt-cache comparison fields under ``prompt_tokens_details`` or
+        response ``model_extra``.  Normalize the fields used by traces.
+        """
+        headers = getattr(response, "headers", None) or getattr(response, "response_headers", None)
+        model_extra = getattr(response, "model_extra", None) or {}
+        diag_source = None
+        if details is not None:
+            diag_source = getattr(details, "cache_diagnostics", None) or getattr(details, "cache_miss_reason", None)
+        if diag_source is None:
+            diag_source = model_extra.get("cache_diagnostics") or model_extra.get("cache_miss_reason")
+
+        diagnostics: dict[str, Any] = {}
+
+        def _header(name: str) -> Any:
+            if not headers:
+                return None
+            try:
+                return headers.get(name) or headers.get(name.lower()) or headers.get(name.title())
+            except Exception:
+                return None
+
+        previous_message_id = (
+            getattr(response, "previous_message_id", None)
+            or getattr(response, "previous_response_id", None)
+            or model_extra.get("previous_message_id")
+            or model_extra.get("previous_response_id")
+            or _header("x-openrouter-previous-message-id")
+            or _header("x-previous-message-id")
+            or _header("openai-previous-response-id")
+        )
+        if previous_message_id:
+            diagnostics["previous_message_id"] = str(previous_message_id)
+
+        if headers:
+            cache_status = _header("x-openrouter-cache-status") or _header("x-cache-status")
+            if cache_status:
+                diagnostics["cache_status"] = str(cache_status).lower()
+
+        if diag_source is not None:
+            if isinstance(diag_source, dict):
+                miss_reason = diag_source.get("cache_miss_reason", diag_source.get("miss_reason"))
+                divergent = diag_source.get("divergent_component") or diag_source.get("first_divergence")
+            else:
+                miss_reason = getattr(diag_source, "cache_miss_reason", None) or getattr(diag_source, "miss_reason", None)
+                divergent = getattr(diag_source, "divergent_component", None) or getattr(diag_source, "first_divergence", None)
+            if miss_reason is not None:
+                diagnostics["miss_reason"] = miss_reason
+            if divergent is not None:
+                diagnostics["divergent_component"] = divergent
+
+        return diagnostics or None
 
 
 # Auto-register on import

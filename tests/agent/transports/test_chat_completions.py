@@ -705,3 +705,53 @@ class TestChatCompletionsCacheStats:
         r = SimpleNamespace(usage=SimpleNamespace(prompt_tokens_details=details))
         result = transport.extract_cache_stats(r)
         assert result == {"cached_tokens": 500, "creation_tokens": 100}
+
+
+class TestChatCompletionsCacheDiagnostics:
+    def test_extract_cache_stats_includes_diagnostics(self, transport):
+        details = SimpleNamespace(
+            cached_tokens=42,
+            cache_write_tokens=7,
+            cache_diagnostics={
+                "cache_miss_reason": "system_changed",
+                "divergent_component": "messages[0]",
+            },
+        )
+        response = SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens_details=details),
+            previous_response_id="resp_prev",
+            headers={"x-openrouter-cache-status": "MISS"},
+        )
+
+        stats = transport.extract_cache_stats(response)
+
+        assert stats["cached_tokens"] == 42
+        assert stats["creation_tokens"] == 7
+        assert stats["diagnostics"] == {
+            "previous_message_id": "resp_prev",
+            "cache_status": "miss",
+            "miss_reason": "system_changed",
+            "divergent_component": "messages[0]",
+        }
+
+    def test_extract_cache_stats_can_return_diagnostics_without_tokens(self, transport):
+        response = SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens_details=None),
+            model_extra={
+                "previous_message_id": "msg_prev",
+                "cache_miss_reason": {
+                    "miss_reason": "model_changed",
+                    "first_divergence": "model",
+                },
+            },
+        )
+
+        stats = transport.extract_cache_stats(response)
+
+        assert stats == {
+            "diagnostics": {
+                "previous_message_id": "msg_prev",
+                "miss_reason": "model_changed",
+                "divergent_component": "model",
+            }
+        }
